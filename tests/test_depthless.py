@@ -185,9 +185,9 @@ def test_multi_message_module():
         return_all_messages = True
     )
 
-    # init tokens + 2 messages from the two-message feedforward
+    # init tokens (single canonical copy, not duplicated L times) + 2 messages from the two-message feedforward
     assert len(messages) == 3
-    assert messages[0].shape == (3, 2, 32, 256)
+    assert messages[0].shape == (1, 2, 32, 256)
     assert messages[1].shape == (3, 2, 32, 256)
     assert messages[2].shape == (3, 2, 32, 256)
 
@@ -211,3 +211,22 @@ def test_recurrent_message_passing():
     logits_recurrent, messages_recurrent = model(tokens, return_messages=True, messages=messages)
     assert logits_recurrent.shape == (2, 10, 256)
     assert len(messages_recurrent) == 14 # 7 from prev + init + 6 messages
+
+def test_ensemble_parameters_and_block_symmetry():
+    from RIM_pytorch.depth_less_transformer import Ensemble, EnsemblesWithMessagePassing, Feedforward
+
+    ens = Ensemble(torch.nn.Linear(16, 16), ensemble_size = 3)
+    assert len(list(ens.parameters())) == 2
+
+    model = EnsemblesWithMessagePassing(
+        modules = Feedforward(dim = 32),
+        ensemble_size = 4,
+        dim = 32,
+        num_message_exchanges = 2
+    )
+
+    tokens = torch.randn(2, 8, 32)
+    out = model(tokens, repeat_input_for_ensemble = True)
+
+    assert out.shape == (4, 2, 8, 32)
+    assert (out - out[0:1]).abs().max().item() > 0.

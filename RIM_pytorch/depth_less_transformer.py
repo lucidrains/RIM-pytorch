@@ -7,10 +7,21 @@ import torch.nn.functional as F
 from torch.nn import Module, Linear, Parameter, ParameterList
 from torch.func import vmap, functional_call
 
-from torch_einops_utils import pack_with_inverse
+from torch_einops_utils import (
+    Identity,
+    Sequential,
+    device_dtype,
+    maybe,
+    maybe_return,
+    pack_with_inverse,
+    pad_left_ndim,
+    safe_cat,
+    softmax,
+    tree_map_tensor,
+)
 from PoPE_pytorch import PoPE, flash_attn_with_pope
 
-from einops import einsum, repeat, rearrange, pack
+from einops import einsum, repeat, rearrange
 from einops.layers.torch import Rearrange, Reduce
 
 # einstein notation
@@ -42,6 +53,9 @@ def exists(v):
 def default(v, d):
     return v if exists(v) else d
 
+def cast_tuple(t):
+    return t if isinstance(t, tuple) else (t,)
+
 # attention
 
 class Attention(Module):
@@ -52,28 +66,33 @@ class Attention(Module):
         heads = 8,
         causal = False,
         key_rmsnorm = False,
+        value_identity = False,
         dropout = 0.,
     ):
         super().__init__()
+        self.dim = dim
+        self.heads = heads
         self.scale = dim_head ** -0.5
         dim_inner = dim_head * heads
         self.causal = causal
+        self.value_identity = value_identity
 
         self.norm = nn.RMSNorm(dim)
-        self.maybe_key_norm = nn.RMSNorm(dim_head) if key_rmsnorm else nn.Identity()
+        self.maybe_key_norm = nn.RMSNorm(dim_head) if key_rmsnorm else Identity()
 
         self.to_q = LinearNoBias(dim, dim_inner)
-        self.to_kv = LinearNoBias(dim, dim_inner * 2)
 
-        self.to_out = LinearNoBias(dim_inner, dim)
-
-        self.to_gates = nn.Sequential(LinearNoBias(dim, heads), Rearrange('... n h -> ... h n 1'))
+        if value_identity:
+            self.to_k = LinearNoBias(dim, dim_inner)
+        else:
+            self.to_kv = LinearNoBias(dim, dim_inner * 2)
+            self.to_out = LinearNoBias(dim_inner, dim)
+            self.to_gates = Sequential(LinearNoBias(dim, heads), Rearrange('... n h -> ... h n 1'))
 
         self.dropout_prob = dropout
         self.dropout = nn.Dropout(dropout)
 
         self.split_heads = Rearrange('b n (h d) -> b h n d', h = heads)
-
         self.merge_heads = Rearrange('b h n d -> b n (h d)')
 
     def forward(
@@ -82,7 +101,6 @@ class Attention(Module):
         context = None,
         pos_emb = None
     ):
-        device = tokens.device
         tokens, inverse_pack = pack_with_inverse(tokens, '* n d')
         tokens = self.norm(tokens)
 
@@ -91,13 +109,19 @@ class Attention(Module):
         else:
             context = tokens
 
-        q, k, v = (self.to_q(tokens), *self.to_kv(context).chunk(2, dim = -1))
+        q = self.split_heads(self.to_q(tokens))
 
-        q, k, v = map(self.split_heads, (q, k, v))
+        if self.value_identity:
+            k = self.split_heads(self.to_k(context))
+            v = self.split_heads(context) if (self.dim % self.heads == 0) else None
+        else:
+            k, v = map(self.split_heads, self.to_kv(context).chunk(2, dim = -1))
 
         k = self.maybe_key_norm(k)
 
         if exists(pos_emb):
+            assert not self.value_identity
+
             out = flash_attn_with_pope(
                 q, k, v,
                 pos_emb = pos_emb,
@@ -106,25 +130,28 @@ class Attention(Module):
                 softmax_scale = self.scale
             )
         else:
-            sim = einsum(q, k, 'b h i d, b h j d -> b h i j')
-
-            sim = sim * self.scale
+            sim = einsum(q, k, 'b h i d, b h j d -> b h i j') * self.scale
 
             if self.causal:
                 i, j = sim.shape[-2:]
-                causal_mask = torch.ones((i, j), dtype = torch.bool, device = device).triu(j - i + 1)
+                causal_mask = torch.ones((i, j), **device_dtype(tokens, dtype = torch.bool)).triu(j - i + 1)
                 sim = sim.masked_fill(causal_mask, -torch.finfo(sim.dtype).max)
 
-            attn = sim.softmax(dim = -1)
-
+            attn = softmax(sim)
             attn = self.dropout(attn)
 
-            out = einsum(attn, v, 'b h i j, b h j d -> b h i d')
+            if exists(v):
+                out = einsum(attn, v, 'b h i j, b h j d -> b h i d')
+            else:
+                out = einsum(attn.mean(dim = 1), context, 'b i j, b j d -> b i d')
 
-        out = self.to_gates(tokens).sigmoid() * out
+        if not self.value_identity:
+            out = self.to_gates(tokens).sigmoid() * out
+            out = self.merge_heads(out)
+            out = self.to_out(out)
+        elif exists(v):
+            out = self.merge_heads(out)
 
-        out = self.merge_heads(out)
-        out = self.to_out(out)
         return inverse_pack(out)
 
 # swiglu ff - Shazeer et al
@@ -166,7 +193,7 @@ class Ensemble(Module):
 
         # avoid the issue with period in the parameter names
 
-        self.param_names = named_params.keys()
+        self.param_names = tuple(named_params.keys())
         self.net_parameters = ParameterList([Parameter(repeat_blocks(param).clone()) for param in named_params.values()])
 
         self.init_()
@@ -180,18 +207,20 @@ class Ensemble(Module):
 
     @torch.no_grad()
     def init_(self):
-        for name, param in self.parameters.items():
-            if 'norm' in name:
-                nn.init.ones_(param)
-            elif 'bias' in name:
+        for name, param in self.param_dict.items():
+            if 'bias' in name:
                 nn.init.zeros_(param)
+            elif 'norm' in name:
+                nn.init.ones_(param)
             elif 'weight' in name:
                 fan_in = param.shape[-1]
                 bound = fan_in ** -0.5
                 nn.init.uniform_(param, -bound, bound)
+            else:
+                nn.init.normal_(param, std = 1e-2)
 
     @property
-    def parameters(self):
+    def param_dict(self):
         return dict(zip(self.param_names, self.net_parameters))
 
     def forward(
@@ -201,15 +230,11 @@ class Ensemble(Module):
         *args,
         **kwargs
     ):
-        params = self.parameters
+        params = self.param_dict
 
         if exists(indices):
-            if isinstance(indices, int):
-                indices = (indices,)
-
-            indices = list(indices)
-            params = {k: v[indices] for k, v in params.items()}
-            tokens = tokens[indices]
+            indices = list(cast_tuple(indices))
+            params, tokens = tree_map_tensor(lambda t: t[indices], (params, tokens))
 
         return self.net_forward(params, tokens, *args, **kwargs)
 
@@ -224,6 +249,7 @@ class EnsemblesWithMessagePassing(Module):
         dim: int | None = None,
         voting_attn: Module | None = None,
         voting_attn_kwargs: dict = dict(dim_head = 64, heads = 8),
+        value_identity_voting: bool = True,
         num_message_exchanges: int = 1,
         routing_schedule: RoutingSchedule | None = None
     ):
@@ -242,9 +268,15 @@ class EnsemblesWithMessagePassing(Module):
         assert isinstance(voting_attn, Module) ^ exists(dim), 'either voting_attn is passed in as a Module or dim is passed in'
 
         if not isinstance(voting_attn, Module):
-            voting_attn = Attention(dim, key_rmsnorm = True, **voting_attn_kwargs)
+            voting_attn = Attention(dim, key_rmsnorm = True, value_identity = value_identity_voting, **voting_attn_kwargs)
+        else:
+            dim = getattr(voting_attn, 'dim', None)
 
         self.voting_attn = voting_attn
+
+        # per-block query embedding breaks query symmetry across blocks during voting
+
+        self.block_query_emb = nn.Parameter(torch.randn(ensemble_size, dim) * 1e-2) if exists(dim) else None
 
     def forward(
         self,
@@ -265,7 +297,10 @@ class EnsemblesWithMessagePassing(Module):
             num_message_exchanges = default(num_message_exchanges, self.num_message_exchanges)
 
         if repeat_input_for_ensemble:
+            init_messages = pad_left_ndim(tokens, 1)
             tokens = repeat(tokens, '... -> l ...', l = self.ensemble_size)
+        else:
+            init_messages = tokens
 
         module_kwargs = default(module_kwargs, dict())
 
@@ -277,8 +312,7 @@ class EnsemblesWithMessagePassing(Module):
                 module_kwargs = {default_name: module_kwargs}
 
         messages = default(messages, [])
-        messages = [*messages, tokens]
-        blocks = self.ensemble_size
+        messages = [*messages, init_messages]
 
         # reframed as recurrent processing of tokens with message passing (attention residual)
 
@@ -293,19 +327,17 @@ class EnsemblesWithMessagePassing(Module):
 
                 # resolve routing config to module name and optional block indices
 
-                if isinstance(config, str) and config in self.ensembles:
-                    mod_name = config
-                    indices = None
-                elif isinstance(config, tuple) and len(config) == 2 and isinstance(config[0], str) and config[0] in self.ensembles:
-                    mod_name, indices = config
-                else:
-                    assert len(self.ensembles) == 1, 'if passing indices directly or relying on string inference in routing_schedule, there must only be one module in the ensemble'
-                    mod_name = next(iter(self.ensembles.keys()))
-                    indices = config
+                match config:
+                    case str() as mod_name if mod_name in self.ensembles:
+                        indices = None
+                    case (str() as mod_name, indices) if mod_name in self.ensembles:
+                        pass
+                    case _:
+                        assert len(self.ensembles) == 1, 'must specify module name in routing_schedule when there are multiple modules in the ensemble'
+                        mod_name, indices = next(iter(self.ensembles.keys())), config
 
                 if exists(indices):
-                    if isinstance(indices, int):
-                        indices = (indices,)
+                    indices = cast_tuple(indices)
 
                     if len(indices) == 0:
                         continue
@@ -329,23 +361,19 @@ class EnsemblesWithMessagePassing(Module):
             if is_last and return_all_messages:
                 continue
 
-            # then we just do attention pooling (attention 'residual') for next round
-            # will use the initial messages coming in as the queries, all products of all the blocks become messages - voting phase
+            # attention pooling (attention 'residual') for next round - voting phase
 
-            flat_messages = torch.cat(messages, dim = 0)
-            all_messages = repeat(flat_messages, 'm b ... d -> (lq b) ... m d', lq = blocks)
+            all_messages = rearrange(safe_cat(messages, dim = 0), 'm ... d -> ... m d')
+            message_queries = rearrange(tokens, 'l ... d -> ... l d')
 
-            message_queries = rearrange(tokens, 'l b ... d -> (l b) ... 1 d')
+            if exists(self.block_query_emb):
+                message_queries = message_queries + self.block_query_emb
 
             # each message producer attends to all messages (and their history) by all other producers
 
             pooled_messages = self.voting_attn(message_queries, all_messages)
 
-            pooled_messages = rearrange(pooled_messages, '(l b) ... 1 d -> l b ... d', l = blocks)
-
-            # keep iterating
-
-            tokens = pooled_messages
+            tokens = rearrange(pooled_messages, '... l d -> l ... d')
 
         if not return_all_messages:
             return tokens
@@ -366,6 +394,7 @@ class DepthlessTransformer(Module):
         ff_expansion_factor = 4.,
         num_tokens = None,
         use_pope = False,
+        value_identity_voting = True,
         routing_schedule: RoutingSchedule | None = None
     ):
         super().__init__()
@@ -397,31 +426,37 @@ class DepthlessTransformer(Module):
             ensemble_size = num_blocks,
             dim = dim,
             voting_attn_kwargs = dict(dim_head = dim_head, heads = heads),
+            value_identity_voting = value_identity_voting,
             num_message_exchanges = num_message_exchanges,
             routing_schedule = routing_schedule
         )
 
         # the attention residual, or just putting together the information coming from various recurrent modules
 
-        self.attn_residual = Attention(dim, key_rmsnorm = True, dim_head = dim_head, heads = heads)
+        self.attn_residual = Attention(
+            dim,
+            key_rmsnorm = True,
+            value_identity = value_identity_voting,
+            dim_head = dim_head,
+            heads = heads
+        )
 
         # readout
 
         self.attn_pool_query = nn.Parameter(torch.randn(dim) * 1e-2)
-        self.readout = nn.Sequential(nn.RMSNorm(dim), LinearNoBias(dim, num_tokens)) if exists(num_tokens) else None
+        self.readout = Sequential(nn.RMSNorm(dim), LinearNoBias(dim, num_tokens)) if exists(num_tokens) else None
 
+    @maybe_return('messages', primary = 'out')
     def forward(
         self,
         tokens,
-        return_messages = False,
         num_message_exchanges: int | None = None,
         routing_schedule: RoutingSchedule | None = None,
         messages: list[Tensor] | None = None
     ):
-        if exists(self.token_emb):
-            tokens = self.token_emb(tokens)
+        tokens = maybe(self.token_emb)(tokens)
 
-        batch, seq_len, blocks = *tokens.shape[:2], self.num_blocks
+        batch, seq_len = tokens.shape[:2]
 
         # positions forwarded to attn ensemble
 
@@ -445,20 +480,11 @@ class DepthlessTransformer(Module):
         # the readout itself is just another message producer
 
         queries = repeat(self.attn_pool_query, 'd -> b n 1 d', b = batch, n = seq_len)
-
-        flat_messages = torch.cat(messages, dim = 0)
-        all_messages = rearrange(flat_messages, 'm b n d -> b n m d')
+        all_messages = rearrange(safe_cat(messages, dim = 0), 'm b n d -> b n m d')
 
         readout_input = self.attn_residual(queries, all_messages)
-
         readout_input = rearrange(readout_input, 'b n 1 d -> b n d')
 
-        if not exists(self.readout):
-            return readout_input
+        out = maybe(self.readout)(readout_input)
 
-        logits = self.readout(readout_input)
-
-        if not return_messages:
-            return logits
-
-        return logits, messages
+        return out, messages
